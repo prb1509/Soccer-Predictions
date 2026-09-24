@@ -1,5 +1,6 @@
 import numpy as np
 import polars as pl
+from exceptions import InvalidMatchDataError
 import logging
 logger = logging.getLogger(__name__)
 
@@ -61,6 +62,52 @@ class Elo:
         return new_rating_a
 
     
+    def ensure_team(self, team: str, rating: float = 1500.0) -> None:
+        """Adds a team with the given rating if it has none yet.
+
+        Parameters
+        ----------
+        team : str
+            Team name.
+        rating : float, optional
+            Starting rating, by default 1500.0 (league average).
+        """
+        self.team_ratings.setdefault(team, rating)
+
+
+    def update_match(self, home_team: str, away_team: str, home_goals: int, away_goals: int) -> None:
+        """Updates both teams' ratings from one result. Outcome only:
+        the margin of victory is ignored. Both teams must already have
+        ratings (see ensure_team).
+
+        Parameters
+        ----------
+        home_team : str
+            Home team name.
+        away_team : str
+            Away team name.
+        home_goals : int
+            Goals scored by the home team.
+        away_goals : int
+            Goals scored by the away team.
+        """
+        home_rating = self.team_ratings[home_team] + self.home_field_advantage
+        away_rating = self.team_ratings[away_team]
+
+        if home_goals > away_goals:
+            score_home, score_away = 1, 0
+        elif home_goals == away_goals:
+            score_home, score_away = 0.5, 0.5
+        else:
+            score_home, score_away = 0, 1
+
+        new_home_rating = self.update_rating(home_rating, away_rating, score_home)
+        new_away_rating = self.update_rating(away_rating, home_rating, score_away)
+
+        self.team_ratings[home_team] = new_home_rating - self.home_field_advantage
+        self.team_ratings[away_team] = new_away_rating
+
+
     def reset_ratings(self) -> None:
         """Resets the ratings for all teams.
         """
@@ -85,7 +132,8 @@ class Elo:
         pl.DataFrame
             DataFrame with updated Elo ratings.
         """
-        elo_data = {"home_elo": [], "away_elo": []}
+        if "match_date" not in data.columns or not data["match_date"].is_sorted():
+            raise InvalidMatchDataError("update_dataframe needs data sorted by match_date; ratings are updated in row order.")
         home_elo = []
         away_elo = []
         if self._fitted:
@@ -95,30 +143,11 @@ class Elo:
         for row in data.iter_rows(named=True):
             home_team = row[team_col]
             away_team = row[opponent_col]
-
-            if home_team not in self.team_ratings:
-                self.team_ratings[home_team] = 1500.0
-            if away_team not in self.team_ratings:
-                self.team_ratings[away_team] = 1500.0
-
+            self.ensure_team(home_team)
+            self.ensure_team(away_team)
             home_elo.append(self.team_ratings[home_team])
             away_elo.append(self.team_ratings[away_team])
-
-            home_rating = self.team_ratings[home_team] + self.home_field_advantage
-            away_rating = self.team_ratings[away_team]
-
-            if row["home_goals"] > row["away_goals"]: 
-                score_home, score_away = 1, 0
-            elif row["home_goals"] == row["away_goals"]: 
-                score_home, score_away = 0.5, 0.5
-            else:  
-                score_home, score_away = 0, 1
-
-            new_home_rating = self.update_rating(home_rating, away_rating, score_home)
-            new_away_rating = self.update_rating(away_rating, home_rating, score_away)
-
-            self.team_ratings[home_team] = new_home_rating - self.home_field_advantage
-            self.team_ratings[away_team] = new_away_rating
+            self.update_match(home_team, away_team, row["home_goals"], row["away_goals"])
 
         self._fitted = True
         return data.with_columns(
