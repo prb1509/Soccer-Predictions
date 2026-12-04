@@ -2,10 +2,11 @@ import numpy as np
 import polars as pl
 from exceptions import InvalidMatchDataError
 import logging
+from models.consts import ELO_HOME_ADVANTAGE, ELO_K, ELO_BASELINE
 logger = logging.getLogger(__name__)
 
 class Elo:
-    def __init__(self, k:float = 20.0, home_field_advantage:float = 60.0) -> None:
+    def __init__(self, k:float = ELO_K, home_field_advantage:float = ELO_HOME_ADVANTAGE) -> None:
         """Elo system for rating teams based on match outcomes.
 
         Parameters
@@ -23,7 +24,7 @@ class Elo:
 
         
     def expected_score(self, rating_a: float, rating_b: float) -> float:
-        """Calculates the expected score for a match between two teams.
+        """Calculates the expected score (0 - 1) for a match between two teams.
 
         Parameters
         ----------
@@ -62,7 +63,7 @@ class Elo:
         return new_rating_a
 
     
-    def ensure_team(self, team: str, rating: float = 1500.0) -> None:
+    def ensure_team(self, team: str, rating: float = ELO_BASELINE) -> None:
         """Adds a team with the given rating if it has none yet.
 
         Parameters
@@ -94,6 +95,9 @@ class Elo:
         home_rating = self.team_ratings[home_team] + self.home_field_advantage
         away_rating = self.team_ratings[away_team]
 
+        if home_goals is None or away_goals is None:
+            return
+        
         if home_goals > away_goals:
             score_home, score_away = 1, 0
         elif home_goals == away_goals:

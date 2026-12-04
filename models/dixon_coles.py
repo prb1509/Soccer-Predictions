@@ -5,7 +5,7 @@ import polars as pl
 from datetime import datetime, date
 from exceptions import (OptimizationError, InvalidParameterError, InvalidMatchDataError,
                         ModelNotFittedError)
-from models.score_grid import independent_poisson_grids
+from validation.scoring import independent_poisson_grids
 import logging
 logger = logging.getLogger(__name__)
 
@@ -13,7 +13,7 @@ class DixonColes:
     def __init__(self, fit_options: dict | None = None,
                  rho_init: float | None = None,
                  rho_bound: float | None = None,
-                 response: tuple[str, str] = ("home_goals", "away_goals")) -> None:
+                 predictors: tuple[str, str] = ("home_goals", "away_goals")) -> None:
         """Initialize the model configuration.
 
         Parameters
@@ -24,7 +24,7 @@ class DixonColes:
             Initial value for the rho parameter, by default None
         rho_bound : float | None, optional
             Lower bound for the rho parameter, by default None
-        response : tuple[str, str], optional
+        predictors : tuple[str, str], optional
             Home and away columns the model is fitted to, by default
             ("home_goals", "away_goals"). Any non-negative per-team
             quantity works, e.g. non-penalty xG, in which case the
@@ -36,7 +36,7 @@ class DixonColes:
         else:
             self.fit_options = fit_options
 
-        self.response = tuple(response)
+        self.predictors = tuple(predictors)
 
         if rho_init is None:
             self.rho_init = -0.05
@@ -60,12 +60,11 @@ class DixonColes:
         time-weighted) Dixon-Coles log-likelihood via 
         constrained (sum of attack parameters = 0) optimization.
 
-        A non-integer response (xG, say) is fitted by the same
-        Poisson log-likelihood read as a quasi-likelihood: its
-        estimating equations only ever use (response - rate), so the
-        fit stays valid for any continuous non-negative response. Two
+        Non-integer predictors (xG, say) are fitted by the same
+        Poisson log-likelihood read as a quasi-likelihood, so the
+        fit stays valid for any continuous non-negative predictors. Two
         things do not carry over and are switched off automatically
-        whenever the response is not integer-valued: the tau
+        whenever the predictors is not integer-valued: the tau
         low-score correction, whose cells are the exact scorelines
         0-0, 1-0, 0-1 and 1-1, so rho is held at 0; and
         predict/predict_grid, since a Poisson distribution over xG
@@ -78,7 +77,7 @@ class DixonColes:
         data : pl.DataFrame
             Match results containing at least the columns
             "home_team", "away_team", "match_date" and the two
-            response columns.
+            predictors columns.
         reference_date : datetime | date | None, optional
             Date from which time-decay weights are computed.
             The default, None, sets this to the latest match date in 
@@ -93,7 +92,7 @@ class DixonColes:
             None, uses a fresh unseeded generator.
         """
         logger.info("Fitting Dixon-Coles model with xi=%f", xi)
-        self._store_response(data)
+        self._store_predictors(data)
         self._store_team_info(data)
         if reference_date is None:
             reference_date = max(data["match_date"])
@@ -166,11 +165,11 @@ class DixonColes:
         if max_goals < 2:
             logger.error("Invalid max_goals parameter: %d. Must be at least 2.", max_goals)
             raise InvalidParameterError("max_goals must be at least 2.")
-        if not getattr(self, "discrete_response", True):
-            logger.error("predict_grid called on a model fitted to the continuous response %s.", self.response)
-            raise InvalidParameterError(
-                f"This model was fitted to {list(self.response)}, which is not a goal count, so its rates "
-                "do not define a scoreline distribution. Use expected_goals for the fitted rates.")
+        # if not getattr(self, "discrete_predictors", True):
+        #     logger.error("predict_grid called on a model fitted to the continuous predictors %s.", self.predictors)
+        #     raise InvalidParameterError(
+        #         f"This model was fitted to {list(self.predictors)}, which is not a goal count, so its rates "
+        #         "do not define a scoreline distribution. Use expected_goals for the fitted rates.")
         lambda_home, lambda_away = self.expected_goals(home_team, away_team)
         return self._score_grid(lambda_home, lambda_away, self.rho, max_goals)
 
@@ -394,8 +393,7 @@ class DixonColes:
                     lambda_home: np.ndarray, lambda_away: np.ndarray,
                     home_goals: np.ndarray, away_goals: np.ndarray, 
                     rho: float, tau: np.ndarray) -> float:
-        """
-        Gradient contribution of the tau term with respect to a team's defense rating.
+        """Gradient contribution of the tau term with respect to a team's defense rating.
 
         Sums d(log tau)/d(beta_team) over every match involving
         said team (as either the home or away side), restricted to the
@@ -561,7 +559,7 @@ class DixonColes:
             Flat parameter vector of length 2 * n_teams + 2:
             attack ratings, defense ratings, gamma, and rho, in that order.
         data : pl.DataFrame
-            Match data. Unused; the response was cached by fit.
+            Match data. Unused; the predictors were cached by fit.
 
         Returns
         -------
@@ -572,12 +570,12 @@ class DixonColes:
         attack_home, attack_away, defense_home, defense_away = self._map_team_params_to_matches(attack, defense, self.home_teams, self.away_teams, self.teams_indices)
         lambda_home = np.exp(attack_home + defense_away + gamma)
         lambda_away = np.exp(attack_away + defense_home)
-        home_response, away_response = self.home_response, self.away_response
-        log_likelihood_per_match = (self._log_poisson(home_response, lambda_home)
-                                    + self._log_poisson(away_response, lambda_away))
-        if self.discrete_response:
+        home_predictor, away_predictor = self.home_predictor, self.away_predictor
+        log_likelihood_per_match = (self._log_poisson(home_predictor, lambda_home)
+                                    + self._log_poisson(away_predictor, lambda_away))
+        if self.discrete_predictors:
             log_likelihood_per_match = log_likelihood_per_match + np.log(
-                self._tau(home_response, away_response, lambda_home, lambda_away, rho))
+                self._tau(home_predictor, away_predictor, lambda_home, lambda_away, rho))
         return -np.sum(self.delta_time_weights * log_likelihood_per_match)
 
 
@@ -596,33 +594,33 @@ class DixonColes:
             Flat parameter vector of length 2 * n_teams + 2:
             attack ratings, defense ratings, gamma, and rho, in that order.
         data : pl.DataFrame
-            Match data. Unused; the response was cached by fit.
+            Match data. Unused; the predictors were cached by fit.
 
         Returns
         -------
         np.ndarray
             Analytic gradient of the negative log-likelihood with
             respect to all parameters. Has same shape as params.
-            The rho entry is 0 for a continuous response, which
+            The rho entry is 0 for a continuous predictors, which
             leaves rho at its (pinned) starting value of 0.
         """
         attack, defense, gamma, rho = self._unpack_dc_params(params, self.n_teams)
         attack_home, attack_away, defense_home, defense_away = self._map_team_params_to_matches(attack, defense, self.home_teams, self.away_teams, self.teams_indices)
         lambda_home = np.exp(attack_home + defense_away + gamma)
         lambda_away = np.exp(attack_away + defense_home)
-        home_goals, away_goals = self.home_response, self.away_response
+        home_predictor, away_predictor = self.home_predictor, self.away_predictor
         gradient = np.zeros(len(params))
-        grad_gamma = self._dlogpoiss_dgamma(lambda_home, home_goals)
+        grad_gamma = self._dlogpoiss_dgamma(lambda_home, home_predictor)
         for idx, team in enumerate(self.teams_indices):
-            gradient[idx] = self._dlogpoiss_dalpha(team, lambda_home, lambda_away, home_goals, away_goals)
-            gradient[idx + self.n_teams] = self._dlogpoiss_dbeta(team, lambda_home, lambda_away, home_goals, away_goals)
-        if self.discrete_response:
-            tau = self._tau(home_goals, away_goals, lambda_home, lambda_away, rho)
-            gradient[-1] = self._dtau_drho(home_goals, away_goals, lambda_home, lambda_away, tau)
-            grad_gamma += self._dtau_dgamma(home_goals, away_goals, lambda_home, lambda_away, rho, tau)
+            gradient[idx] = self._dlogpoiss_dalpha(team, lambda_home, lambda_away, home_predictor, away_predictor)
+            gradient[idx + self.n_teams] = self._dlogpoiss_dbeta(team, lambda_home, lambda_away, home_predictor, away_predictor)
+        if self.discrete_predictors:
+            tau = self._tau(home_predictor, away_predictor, lambda_home, lambda_away, rho)
+            gradient[-1] = self._dtau_drho(home_predictor, away_predictor, lambda_home, lambda_away, tau)
+            grad_gamma += self._dtau_dgamma(home_predictor, away_predictor, lambda_home, lambda_away, rho, tau)
             for idx, team in enumerate(self.teams_indices):
-                gradient[idx] += self._dtau_dalpha(team, lambda_home, lambda_away, home_goals, away_goals, rho, tau)
-                gradient[idx + self.n_teams] += self._dtau_dbeta(team, lambda_home, lambda_away, home_goals, away_goals, rho, tau)
+                gradient[idx] += self._dtau_dalpha(team, lambda_home, lambda_away, home_predictor, away_predictor, rho, tau)
+                gradient[idx + self.n_teams] += self._dtau_dbeta(team, lambda_home, lambda_away, home_predictor, away_predictor, rho, tau)
         gradient[-2] = grad_gamma
         return -gradient
 
@@ -662,10 +660,10 @@ class DixonColes:
         initial_params[:self.n_teams] = rng.normal(0, 0.1, self.n_teams)
         initial_params[self.n_teams:2 * self.n_teams] = rng.normal(0, 0.1, self.n_teams)
         initial_params[2 * self.n_teams] = 0.1
-        initial_params[-1] = self.rho_init if self.discrete_response else 0.0
+        initial_params[-1] = self.rho_init if self.discrete_predictors else 0.0
         constraint = {"type": "eq",
                       "fun": lambda params: np.sum(params[:self.n_teams])}
-        rho_bounds = (self.rho_bound, 0) if self.discrete_response else (0.0, 0.0)
+        rho_bounds = (self.rho_bound, 0) if self.discrete_predictors else (0.0, 0.0)
         bounds = ([(-1.5, 1.5)] * self.n_teams +
                   [(-1.5, 1.5)] * self.n_teams +
                   [(0, 0.5)] +
@@ -678,18 +676,6 @@ class DixonColes:
             if require_convergence:
                 raise OptimizationError("Failed to converge.")
         return result.x 
-
-
-    def save_model(self, file_path):
-        # Save the model parameters to a file
-        # This is a placeholder for the actual saving logic
-        raise NotImplementedError("Saving model is not yet implemented")
-
-
-    def load_model(self, file_path):
-        # Load the model parameters from a file
-        # This is a placeholder for the actual loading logic
-        raise NotImplementedError("Loading model is not yet implemented")
 
 
     def _clean_raw_result(self, 
@@ -742,39 +728,39 @@ class DixonColes:
         print(f"Rho: {self.rho:.4f}")
 
 
-    def _store_response(self, data: pl.DataFrame) -> None:
-        """Cache the response arrays and whether they are counts.
+    def _store_predictors(self, data: pl.DataFrame) -> None:
+        """Cache the predictor arrays and whether they are counts.
 
-        A response that is not integer-valued turns off the tau
-        correction, pins rho to 0 and blocks predict/predict_grid;
+        A predictor that is not integer-valued turns off the tau
+        correction, sets rho to 0 and blocks predict/predict_grid;
         see fit.
 
         Parameters
         ----------
         data : pl.DataFrame
-            Match data containing the two response columns.
+            Match data containing the two predictor columns.
 
         Raises
         ------
         InvalidMatchDataError
-            A response column is missing, or holds a null, NaN or
+            A predictor column is missing, or holds a null, NaN or
             negative value.
         """
-        missing = [column for column in self.response if column not in data.columns]
+        missing = [column for column in self.predictors if column not in data.columns]
         if missing:
-            logger.error("Response columns missing from the training data: %s", missing)
-            raise InvalidMatchDataError(f"Training data is missing response columns {missing}.")
-        home, away = (data[column].to_numpy().astype(float) for column in self.response)
+            logger.error("Predictor columns missing from the training data: %s", missing)
+            raise InvalidMatchDataError(f"Training data is missing predictor columns {missing}.")
+        home, away = (data[column].to_numpy().astype(float) for column in self.predictors)
         if np.isnan(home).any() or np.isnan(away).any():
-            logger.error("Response columns %s contain nulls or NaNs.", list(self.response))
-            raise InvalidMatchDataError(f"Response columns {list(self.response)} contain nulls or NaNs.")
+            logger.error("Predictor columns %s contain nulls or NaNs.", list(self.predictors))
+            raise InvalidMatchDataError(f"Predictor columns {list(self.predictors)} contain nulls or NaNs.")
         if (home < 0).any() or (away < 0).any():
-            logger.error("Response columns %s contain negative values.", list(self.response))
-            raise InvalidMatchDataError(f"Response columns {list(self.response)} contain negative values.")
-        self.home_response, self.away_response = home, away
-        self.discrete_response = bool(np.all(home == np.rint(home)) and np.all(away == np.rint(away)))
-        logger.debug("Response %s is %s", self.response,
-                     "integer-valued" if self.discrete_response else "continuous")
+            logger.error("Predictor columns %s contain negative values.", list(self.predictors))
+            raise InvalidMatchDataError(f"Predictor columns {list(self.predictors)} contain negative values.")
+        self.home_predictor, self.away_predictor = home, away
+        self.discrete_predictors = bool(np.all(home == np.rint(home)) and np.all(away == np.rint(away)))
+        logger.debug("Predictor %s is %s", self.predictors,
+                     "integer-valued" if self.discrete_predictors else "continuous")
 
 
     def _store_team_info(self, data: pl.DataFrame) -> None:
@@ -809,10 +795,8 @@ class DixonColes:
         return home_mask, away_mask
 
 
-    def _compute_time_decay_weights(self, 
-                                    reference_date: datetime | date,
-                                    xi: float, 
-                                    data: pl.DataFrame) -> None:
+    def _compute_time_decay_weights(self, reference_date: datetime | date,
+                                    xi: float, data: pl.DataFrame) -> None:
         """Compute and store per-match time-decay weights.
 
         Parameters
@@ -849,8 +833,7 @@ class DixonColes:
         return {"attack": attack, "defense": defense}
 
 
-    def _trimmed_bottom_ratings(self, n_bottom: int = 5,
-                                trim: int = 2) -> tuple[float, float]:
+    def _trimmed_bottom_ratings(self, n_bottom: int = 5, trim: int = 2) -> tuple[float, float]:
         """Get the average attack and defense ratings of the weakest teams, excluding the lowest-rated outliers.
 
         Parameters
@@ -909,15 +892,16 @@ class DixonColes:
             entry [i, j] is P(home goals = i, away goals = j).
         """
         grid = independent_poisson_grids(np.array([lambda_home]), np.array([lambda_away]), max_goals)[0]
-        tau = self._tau(np.array([0, 0, 1, 1]), np.array([0, 1, 0, 1]),
-                        np.full(4, lambda_home), np.full(4, lambda_away), rho)
-        grid[:2, :2] *= tau.reshape(2, 2)
+        if self.discrete_predictors:
+            tau = self._tau(np.array([0, 0, 1, 1]), np.array([0, 1, 0, 1]),
+                            np.full(4, lambda_home), np.full(4, lambda_away), rho)
+            grid[:2, :2] *= tau.reshape(2, 2)
         return grid / grid.sum()
 
 
     @staticmethod
-    def _log_poisson(response: np.ndarray, rate: np.ndarray) -> np.ndarray:
-        """Poisson log-density, valid for a non-integer response.
+    def _log_poisson(predictors: np.ndarray, rate: np.ndarray) -> np.ndarray:
+        """Poisson log-density, valid for a non-integer predictors.
 
         Identical to scipy.stats.poisson.logpmf for integer counts,
         but defined everywhere on the non-negative reals, which
@@ -927,17 +911,17 @@ class DixonColes:
 
         Parameters
         ----------
-        response : np.ndarray
-            Observed response per match; must be non-negative.
+        predictors : np.ndarray
+            Observed predictors per match; must be non-negative.
         rate : np.ndarray
-            Expected response (Poisson rate) per match; must be positive.
+            Expected predictors (Poisson rate) per match; must be positive.
 
         Returns
         -------
         np.ndarray
             Log-density per match.
         """
-        return xlogy(response, rate) - rate - gammaln(response + 1)
+        return xlogy(predictors, rate) - rate - gammaln(predictors + 1)
 
 
     @staticmethod

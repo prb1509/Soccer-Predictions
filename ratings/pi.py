@@ -2,11 +2,12 @@ import numpy as np
 import polars as pl
 from exceptions import InvalidMatchDataError
 import logging
+from models.consts import PI_C, PI_GAMMA, PI_LAMBDA
 logger = logging.getLogger(__name__)
 
 class Pi:
-    def __init__(self, gamma:float = 0.7, 
-    lambda_:float = 0.035, c:float = 3) -> None:
+    def __init__(self, gamma:float = PI_GAMMA, 
+    lambda_:float = PI_LAMBDA, c:float = PI_C) -> None:
         """Pi system for rating teams based on match outcomes.
 
         Reference:
@@ -52,9 +53,9 @@ class Pi:
             Expected goal difference for the home team.
         """
         if home_rating < 0:
-            gd = -(10**np.abs((home_rating)/self.c) - 1)
+            gd = -(10**np.abs((home_rating) / self.c) - 1)
         else:
-            gd = 10**(home_rating/self.c) - 1
+            gd = 10**(home_rating / self.c) - 1
         return gd
 
 
@@ -209,6 +210,8 @@ class Pi:
             self.ensure_team(away_team)
             home_pi.append(self.home_ratings[home_team])
             away_pi.append(self.away_ratings[away_team])
+            if row["home_goals"] is None or row["away_goals"] is None:
+                continue
             self.update_match(home_team, away_team, row["home_goals"], row["away_goals"])
 
         self._fitted = True
