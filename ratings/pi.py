@@ -1,11 +1,13 @@
 import numpy as np
 import polars as pl
+from exceptions import InvalidMatchDataError
 import logging
+from models.consts import PI_C, PI_GAMMA, PI_LAMBDA
 logger = logging.getLogger(__name__)
 
 class Pi:
-    def __init__(self, gamma:float = 0.7, 
-    lambda_:float = 0.035, c:float = 3) -> None:
+    def __init__(self, gamma:float = PI_GAMMA, 
+    lambda_:float = PI_LAMBDA, c:float = PI_C) -> None:
         """Pi system for rating teams based on match outcomes.
 
         Reference:
@@ -51,9 +53,9 @@ class Pi:
             Expected goal difference for the home team.
         """
         if home_rating < 0:
-            gd = -(10**np.abs((home_rating)/self.c) - 1)
+            gd = -(10**np.abs((home_rating) / self.c) - 1)
         else:
-            gd = 10**(home_rating/self.c) - 1
+            gd = 10**(home_rating / self.c) - 1
         return gd
 
 
@@ -116,11 +118,57 @@ class Pi:
         tuple[list[float], list[float]]
             Updated ratings for the home and away teams.
         """
-        home_ratings[0] += self.lambda_ * (actual_gd - expected_gd) 
-        home_ratings[1] += self.gamma * (actual_gd - expected_gd) * self.lambda_ 
-        away_ratings[1] -= self.lambda_ * (actual_gd - expected_gd)
-        away_ratings[0] -= self.gamma * (actual_gd - expected_gd) * self.lambda_ 
+        delta = self.lambda_ * self.psi(actual_gd - expected_gd)
+        home_ratings[0] += delta
+        home_ratings[1] += self.gamma * delta
+        away_ratings[1] -= delta
+        away_ratings[0] -= self.gamma * delta
         return home_ratings, away_ratings
+    
+
+    def psi(self, error: float):
+        return self.c * np.log10(1 + abs(error)) * np.sign(error)
+
+
+    def ensure_team(self, team: str, home_rating: float = 0.0, away_rating: float = 0.0) -> None:
+        """Adds a team with the given ratings if it has none yet.
+
+        Parameters
+        ----------
+        team : str
+            Team name.
+        home_rating : float, optional
+            Starting home rating, by default 0.0 (league average).
+        away_rating : float, optional
+            Starting away rating, by default 0.0 (league average).
+        """
+        self.home_ratings.setdefault(team, home_rating)
+        self.away_ratings.setdefault(team, away_rating)
+
+
+    def update_match(self, home_team: str, away_team: str, home_goals: int, away_goals: int) -> None:
+        """Updates both teams' home and away ratings from one result.
+        Both teams must already have ratings (see ensure_team).
+
+        Parameters
+        ----------
+        home_team : str
+            Home team name.
+        away_team : str
+            Away team name.
+        home_goals : int
+            Goals scored by the home team.
+        away_goals : int
+            Goals scored by the away team.
+        """
+        expected_gd = self.expected_goal_difference(self.home_ratings[home_team], self.away_ratings[away_team])
+        updated_home, updated_away = self.update_rating(
+            [self.home_ratings[home_team], self.away_ratings[home_team]],
+            [self.home_ratings[away_team], self.away_ratings[away_team]],
+            home_goals - away_goals, expected_gd)
+        self.home_ratings[home_team], self.away_ratings[home_team] = updated_home
+        self.home_ratings[away_team], self.away_ratings[away_team] = updated_away
+
 
     def reset_ratings(self) -> None:
         """Resets the ratings for all teams.
@@ -147,6 +195,8 @@ class Pi:
         pl.DataFrame
             DataFrame with updated Pi ratings.
         """
+        if "match_date" not in data.columns or not data["match_date"].is_sorted():
+            raise InvalidMatchDataError("update_dataframe needs data sorted by match_date; ratings are updated in row order.")
         home_pi = []
         away_pi = []
         if self._fitted:
@@ -156,37 +206,13 @@ class Pi:
         for row in data.iter_rows(named=True):
             home_team = row[team_col]
             away_team = row[opponent_col]
-
-            if home_team not in self.home_ratings:
-                self.home_ratings[home_team] = 0.0
-
-            if away_team not in self.away_ratings:
-                self.away_ratings[away_team] = 0.0
-
-            if home_team not in self.away_ratings:
-                self.away_ratings[home_team] = 0.0
-            
-            if away_team not in self.home_ratings:
-                self.home_ratings[away_team] = 0.0
-
-            home_rating = self.home_ratings[home_team]
-            away_rating = self.away_ratings[away_team]
-            
-            home_pi.append(home_rating)
-            away_pi.append(away_rating)
-
-            expected_gd = self.expected_goal_difference(home_rating, away_rating)
-
-            actual_gd = row["home_goals"] - row["away_goals"]
-
-            updated_home_rating, updated_away_rating = self.update_rating([home_rating, self.away_ratings[home_team]], 
-                                                        [self.home_ratings[away_team], away_rating], 
-                                                        actual_gd, expected_gd)
-
-            self.home_ratings[home_team] = updated_home_rating[0]
-            self.away_ratings[home_team] = updated_home_rating[1]
-            self.home_ratings[away_team] = updated_away_rating[0]
-            self.away_ratings[away_team] = updated_away_rating[1]
+            self.ensure_team(home_team)
+            self.ensure_team(away_team)
+            home_pi.append(self.home_ratings[home_team])
+            away_pi.append(self.away_ratings[away_team])
+            if row["home_goals"] is None or row["away_goals"] is None:
+                continue
+            self.update_match(home_team, away_team, row["home_goals"], row["away_goals"])
 
         self._fitted = True
         return data.with_columns(

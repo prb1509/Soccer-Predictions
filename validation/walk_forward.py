@@ -1,487 +1,355 @@
-from collections.abc import Callable
-from typing import Any
-import numpy as np
-import polars as pl
-from enum import IntEnum
-from exceptions import *
 import logging
+from datetime import date
+import polars as pl
+from joblib import Parallel, delayed
+from models.forecasters import Forecaster, RefitForecaster, MarketOddsForecaster
+from collections.abc import Iterator
+from validation.scoring import model_probs_from_grids
+from models.consts import ID, FIRST_XG_SEASON
+from exceptions import InvalidMatchDataError, InvalidParameterError, LeakageError
 logger = logging.getLogger(__name__)
 
-class Outcome(IntEnum):
-    HOME_WIN = 0
-    DRAW = 1
-    AWAY_WIN = 2
-
-
-def default_outcome_idx(row: dict[str, Any], 
-                        home_goals_col: str, 
-                        away_goals_col: str) -> Outcome:
-    """Determines the outcome of a match based on goal counts.
-
-    Parameters
-    ----------
-    row : dict[str, Any]
-        A single match record, as produced by DataFrame.iter_rows(named=True)
-    home_goals_col : str
-        Name of the column corresponding to home-team goals.
-    away_goals_col : str
-        Name of the column corresponding to away-team goals.
-
-    Returns
-    -------
-    Outcome
-        The outcome of the match.
+def name_forecaster_cols(data: pl.DataFrame, forecaster_name: str) -> pl.DataFrame:
     """
-    if row[home_goals_col] > row[away_goals_col]:
-        return Outcome.HOME_WIN
-    elif row[away_goals_col] > row[home_goals_col]:
-        return Outcome.AWAY_WIN
-    else:
-        return Outcome.DRAW
-
-
-def _fit_model(model_factory: Callable[[], Any],
-               train_data: pl.DataFrame, 
-               date_col: str, 
-               fit_kwargs: dict[str, Any] | None = None) -> Any:
-    """Fits a model on the given training data.
-
-    Parameters
-    ----------
-    model_factory : Callable[[], Any]
-        Zero-argument callable that returns a fresh, unfitted model
-        instance. Called once per training window. Must return a new
-        instance on every call, not a shared/reused one; reusing an
-        instance would carry fitted state over from the previous window
-        into the next fit, silently breaking the isolation walk-forward
-        evaluation depends on.
-    train_data : pl.DataFrame
-        The data on which to fit the model.
-    date_col : str
-        Name of the column containing the match dates.
-    fit_kwargs : dict[str, Any] | None = None
-        Extra keyword arguments forwarded as-is to the model's fit method.
-
-    Returns
-    -------
-    Any
-        The fitted model.
-    """
-    model = model_factory()
-    fit_kwargs = fit_kwargs or {}
-    try:
-        model.fit(train_data, **fit_kwargs)
-        return model
-    except Exception as e:
-        logger.error("Walk forward fit failed on window ending %s (%d rows)", train_data[date_col][-1], train_data.height)
-        logger.exception(e, stack_info=True)
-        return None
- 
- 
-def _known_teams(model: Any) -> set[str] | None:
-    """Returns the set of known team names from the model.
-
-    Parameters
-    ----------
-    model : Any
-        The model instance.
-
-    Returns
-    -------
-    set[str] | None
-        Set of known team names.
-    """
-    if hasattr(model, "result") and isinstance(model.result, dict):
-        return set(model.result.keys()).difference({"gamma", "rho"})
-    elif hasattr(model, "team_ratings") and isinstance(model.team_ratings, dict):
-        return set(model.team_ratings.keys())
-    else:
-        logger.warning("Model %s does not have a known team list. Unknown teams will not be detected.", type(model).__name__)
-        return None
- 
- 
-def _score_window(model: Any, test_data: pl.DataFrame, predict_fn: Callable,
-                  outcome_fn: Callable[[dict[str, Any]], Outcome],
-                  home_col: str, away_col: str, date_col: str, 
-                  records: list[dict[str, Any]], extra_cols: list[str],
-                  model_info_fn: Callable[[Any, str, str, dict[str, Any]], dict[str, Any]] | None = None) -> None:
-    """Scores a single evaluation window.
-
-    Parameters
-    ----------
-    model : Any
-        The model instance.
-    test_data : pl.DataFrame
-        Subset of full match data for the current evaluation window.
-    predict_fn : Callable
-        Adapts a model's native prediction call into the uniform
-        (model, row) signature this module expects, pulling whatever
-        fields it needs from row itself (e.g. team names) to call the
-        model however its own predict method is actually shaped. Must
-        return probabilities in [home, draw, away] order and
-        is required for rps, brier, log_loss to score correctly.
-    outcome_fn : Callable[[dict[str, Any]], Outcome]
-        The function to compute the outcome of a match.
-    home_col : str
-        Name of the column containing the home team names.
-    away_col : str
-        Name of the column containing the away team names.
-    date_col : str
-        Name of the column containing the match dates.
-    records : list[dict[str, Any]]
-        List to which the evaluation results will be appended.
-    model_info_fn : Callable[[Any, str, str, dict[str, Any]], dict[str, Any]] | None
-        Function to extract model parameters information to store in records.
-    """
-    teams_ok = _known_teams(model)
-    unknown_teams = 0
-    for row in test_data.iter_rows(named=True):
-        home, away = row[home_col], row[away_col]
-        if teams_ok is not None and (home not in teams_ok or away not in teams_ok):
-            logger.warning("Unknown team(s) in row: %s vs %s on %s", home, away, row[date_col])
-            unknown_teams += 1
-        try:
-            probs = np.asarray(predict_fn(model, row), dtype=float)
-        except Exception as e:
-            logger.error("Walk forward predict failed for %s vs %s on %s", home, away, row[date_col])
-            logger.exception(e, stack_info=True)
-            raise
-        base_record_data = {"match_date": row[date_col],
-                        "home_team": home,
-                        "away_team": away,
-                        "probs": probs.tolist(),
-                        "outcome": outcome_fn(row)} | {col: row[col] for col in extra_cols}
-        if model_info_fn is not None:
-            base_record_data.update(model_info_fn(model, home, away, row))
-        records.append(base_record_data)
-
-    if unknown_teams:
-        logger.info("Walk forward: %d rows in this window had unknown team(s)", unknown_teams)
-        logger.info("Empirical priors used to fill in missing team strengths.")
-    logger.debug("Walk forward: scored %d rows in this window, %d unknown teams", test_data.height, unknown_teams)
-    logger.debug("Scores: %s", records[-test_data.height:])
-
-
-def _unpack_cols(col_names: dict[str, str] | None) -> tuple[str, str, str, str, str]:
-    """Unpacks the column names for the five required columns.
-
-    Parameters
-    ----------
-    col_names : dict[str, str] | None
-        Maps the five required column names, "date_col", "home_col",
-        "away_col", "home_goals_col", "away_goals_col", to the actual
-        column names in data. If None, defaults to
-        {"date_col": "match_date", "home_col": "home_team",
-        "away_col": "away_team", "home_goals_col": "home_goals",
-        "away_goals_col": "away_goals"}. If provided, all five keys are
-        required; a partial mapping raises a KeyError rather than
-        falling back to defaults for the missing keys.
-
-    Returns
-    -------
-    tuple[str, str, str, str, str]
-        Tuple of the five column names. 
-    """
-    if col_names is None:
-        col_names = {"date_col": "match_date",
-                     "home_col": "home_team",
-                     "away_col": "away_team",
-                     "home_goals_col": "home_goals",
-                     "away_goals_col": "away_goals"}
-    return (col_names["date_col"], col_names["home_col"], col_names["away_col"], col_names["home_goals_col"], col_names["away_goals_col"])
-
-
-def walk_forward_by_date(
-        data: pl.DataFrame,
-        model_factory: Callable[[], Any],
-        predict_fn: Callable,
-        extra_cols: list[str],
-        col_names: dict[str, str] | None = None,
-        min_train_matches: int = 380,
-        rolling_window: int | None = None,
-        fit_kwargs: dict[str, Any] | None = None, 
-        model_info_fn: Callable[[Any, str, str, dict[str, Any]], dict[str, Any]] | None = None
-) -> pl.DataFrame:
-    """Performs walk-forward validation on the given data. Each 
-    walk-forward evaluation step size is determined by the matchday dates and 
-    matches played in the matchday.
+    Rename columns in the DataFrame to include the forecaster's name as a prefix, except for the 'match_id' column.
 
     Parameters
     ----------
     data : pl.DataFrame
-        Full match history. Must contain the five columns referenced by
-        col_names (or the defaults, if col_names is None). Any
-        additional columns are passed through untouched to the model's
-        fit method, so columns needed only by a specific model's
-        fitting logic don't need to be known.
-        Does not need to be pre-sorted by date as each function 
-        sorts by date_col internally.
-    model_factory : Callable[[], Any]
-        Zero-argument callable that returns a fresh, unfitted model
-        instance. Called once per training window. Must return a new
-        instance on every call, not a shared/reused one; reusing an
-        instance would carry fitted state over from the previous window
-        into the next fit, silently breaking the isolation walk-forward
-        evaluation depends on.
-    predict_fn : Callable
-        Adapts a model's native prediction call into the uniform
-        (model, row) signature this module expects, pulling whatever
-        fields it needs from row itself (e.g. team names) to call the
-        model however its own predict method is actually shaped. Must
-        return probabilities in [home, draw, away] order and
-        is required for rps, brier, log_loss to score correctly.
-    col_names : dict[str, str] | None = None
-        Maps the five required column names, "date_col", "home_col",
-        "away_col", "home_goals_col", "away_goals_col", to the actual
-        column names in data. If None, defaults to
-        {"date_col": "match_date", "home_col": "home_team",
-        "away_col": "away_team", "home_goals_col": "home_goals",
-        "away_goals_col": "away_goals"}. If provided, all five keys are
-        required; a partial mapping raises a KeyError rather than
-        falling back to defaults for the missing keys.
-    min_train_matches : int = 380
-        Number of matches used for model burn in; that is, before any
-        evaluation begins and primarily for model parameters to converge 
-        initially. Subsequent refits grow (or slide, if
-        rolling_window is set) from this starting point.
-    rolling_window : int | None = None
-        Number of most-recent matches to train on at each refit. If
-        None, training uses an expanding window: every past match is
-        kept. If set, training uses a fixed-size sliding window: matches
-        older than rolling_window are dropped as new ones arrive. Note
-        this is redundant (and can discard information a smoother
-        approach would keep) for models that already apply their own
-        time-decay weighting internally
-    fit_kwargs : dict[str, Any] | None = None
-        Extra keyword arguments forwarded as-is to the model's fit method.
-    model_info_fn : Callable[[Any, str, str, dict[str, Any]], dict[str, Any]] | None
-        Function to extract model parameters information to store in records.
+        Dataframe the forecaster forecasts on, containing match data and predictions.
+    forecaster_name : str
+        Name of the forecaster to prefix to the column names.
+
     Returns
     -------
     pl.DataFrame
-        Dataframe containing the evaluation results 
-        (match date, home/away teams, predicted/actual outcomes).
+        Dataframe with renamed columns.
     """
-    logger.info("Running walk-forward validation by matchday date with min_train_matches=%d, rolling_window=%s", min_train_matches, rolling_window)
-    date_col, home_col, away_col, home_goals_col, away_goals_col = _unpack_cols(col_names)
-    data = data.sort(date_col)
-    outcome_fn = (lambda row: default_outcome_idx(row, home_goals_col, away_goals_col))
-    n = data.height
-    records = []
-    cutoffs = data[date_col].unique().sort().to_list()
-    windows = [(d, data.filter(pl.col(date_col) == d)) for d in cutoffs]
-    train_end = 0
-    if min_train_matches >= n:
-        logger.warning("Not enough matches to perform walk-forward validation. Data has %d matches, but min_train_matches=%d.", n, min_train_matches)
-        return pl.DataFrame(records)
-    for cutoff, test_data in windows:
-        if train_end < min_train_matches:
-            train_end += test_data.height
-            continue
-        train_start = 0 if rolling_window is None else max(0, train_end - rolling_window)
-        train_data = data.slice(train_start, train_end - train_start)
-        model = _fit_model(model_factory, train_data, date_col, fit_kwargs)
-        if model is not None:
-            _score_window(model, test_data, predict_fn, outcome_fn, home_col,
-                            away_col, date_col, records, extra_cols, model_info_fn)
-        train_end += test_data.height
-        logger.info("[walk_forward] refit through %s -- %d/%d matches trained on, %d scored so far", cutoff, train_end, n, len(records))
-    return pl.DataFrame(records)
+    for col in data.columns:
+        if col != ID:
+            col_name = f"{forecaster_name}_{col}"
+            data = data.rename({col: col_name})
+    return data
 
 
-def walk_forward_by_refit_window(
-        data: pl.DataFrame, 
-        model_factory: Callable[[], Any],
-        predict_fn: Callable,
-        extra_cols: list[str],
-        col_names: dict[str, str] | None = None,
-        min_train_matches: int = 380,
-        refit_every: int = 10,
-        rolling_window: int | None = None,
-        fit_kwargs: dict[str, Any] | None = None,
-        model_info_fn: Callable[[Any, str, str, dict[str, Any]], dict[str, Any]] | None = None) -> pl.DataFrame:
-    """Performs walk-forward validation by refitting the model at fixed intervals.
-    Unlike the per matchday walk forward validation, this approach 
-    can fit matches of the same matchday in different walk forward steps if the 
-    refit window is small enough. 
+def check_forecaster_column_name_duplication(data: pl.DataFrame, forecaster_name : str):
+    """Checks for forecaster name duplication so that columns are not overwritten by accident.
+    NOTE TO SELF: This check has a false positive if a forecaster name is a prefix of another forecaster name. 
 
     Parameters
     ----------
     data : pl.DataFrame
-        Full match history. Must contain the five columns referenced by
-        col_names (or the defaults, if col_names is None). Any
-        additional columns are passed through untouched to the model's
-        fit method, so columns needed only by a specific model's
-        fitting logic don't need to be known.
-        Does not need to be pre-sorted by date as each function 
-        sorts by date_col internally.
-    model_factory : Callable[[], Any]
-        Zero-argument callable that returns a fresh, unfitted model
-        instance. Called once per training window. Must return a new
-        instance on every call, not a shared/reused one; reusing an
-        instance would carry fitted state over from the previous window
-        into the next fit, silently breaking the isolation walk-forward
-        evaluation depends on.
-    predict_fn : Callable
-        Adapts a model's native prediction call into the uniform
-        (model, row) signature this module expects, pulling whatever
-        fields it needs from row itself (e.g. team names) to call the
-        model however its own predict method is actually shaped. Must
-        return probabilities in [home, draw, away] order and
-        is required for rps, brier, log_loss to score correctly.
-    col_names : dict[str, str] | None = None
-        Maps the five required column names, "date_col", "home_col",
-        "away_col", "home_goals_col", "away_goals_col", to the actual
-        column names in data. If None, defaults to
-        {"date_col": "match_date", "home_col": "home_team",
-        "away_col": "away_team", "home_goals_col": "home_goals",
-        "away_goals_col": "away_goals"}. If provided, all five keys are
-        required; a partial mapping raises a KeyError rather than
-        falling back to defaults for the missing keys.
-    min_train_matches : int = 380
-        Number of matches used for model burn in; that is, before any
-        evaluation begins and primarily for model parameters to converge 
-        initially. Subsequent refits grow (or slide, if
-        rolling_window is set) from this starting point.
-    refit_every : int = 10
-        Number of matches between refits. Also determines the size of
-        each test window, since exactly this many matches are scored
-        under a given fit before the next refit occurs. Note that the 
-        final window may contain fewer matches.
-    rolling_window : int | None = None
-        Number of most-recent matches to train on at each refit. If
-        None, training uses an expanding window: every past match is
-        kept. If set, training uses a fixed-size sliding window: matches
-        older than rolling_window are dropped as new ones arrive. Note
-        this is redundant (and can discard information a smoother
-        approach would keep) for models that already apply their own
-        time-decay weighting internally
-    fit_kwargs : dict[str, Any] | None = None
-        Extra keyword arguments forwarded as-is to the model's fit method.
-    model_info_fn : Callable[[Any, str, str, dict[str, Any]], dict[str, Any]] | None
-        Function to extract model parameters information to store in records.
-
-    Returns
-    -------
-    pl.DataFrame
-        Dataframe containing the evaluation results 
-        (match date, home/away teams, predicted/actual outcomes).
+        Data containing columns.
+    forecaster_name : str
+        Name of forecaster.
     """
-    logger.info("Running walk-forward validation by refit window with min_train_matches=%d, refit_every=%d, rolling_window=%s", min_train_matches, refit_every, rolling_window)
-    if refit_every <= 0:
-        raise InvalidParameterError("refit_every must be positive.")
+    for column in data.columns:
+        if column.startswith(f"{forecaster_name}_"):
+            raise ValueError(f"Column {column} already exists in the DataFrame.")
+
     
-    date_col, home_col, away_col, home_goals_col, away_goals_col = _unpack_cols(col_names)
-    data = data.sort(date_col)
-    outcome_fn = (lambda row: default_outcome_idx(row, home_goals_col, away_goals_col))
-    n = data.height
-    records = []
-    train_end = min_train_matches
-    if min_train_matches >= n:
-        logger.warning("Not enough matches to perform walk-forward validation. Data has %d matches, but min_train_matches=%d.", n, min_train_matches)
-        return pl.DataFrame(records)
-    while train_end < n:
-        train_start = 0 if rolling_window is None else max(0, train_end - rolling_window)
-        train_data = data.slice(train_start, train_end - train_start)
-        test_data = data.slice(train_end, refit_every)
-        if test_data.height == 0:
+def has_result() -> pl.Expr:
+    """Check whether a match has been played; ie, has a result.
+
+    Returns
+    -------
+    pl.Expr
+        Polars expression that evaluates to True for matches that have been played.
+    """
+    return pl.col("is_result")
+
+
+def results_before_date(data: pl.DataFrame) -> pl.DataFrame:
+    """Count for each date, the number of results dated strictly before it.
+
+    Parameters
+    ----------
+    data : pl.DataFrame
+        DataFrame containing match data with a 'match_date' column.
+
+    Returns
+    -------
+    pl.DataFrame
+        DataFrame with 'match_date' and 'results_before' columns.
+    """
+    return (data.group_by("match_date")
+            .agg(has_result().sum().alias("n_results"))
+            .sort("match_date")
+            .with_columns((pl.col("n_results").cum_sum() - pl.col("n_results")).alias("results_before"))
+            .select("match_date", "results_before"))
+
+
+def get_min_history(data: pl.DataFrame, through_season: int | None, min_results: int = 306) -> int:
+    """
+    Return the minimum number of historical results required for a fit for a given league.
+
+    Parameters
+    ----------
+    data : pl.DataFrame
+        The dataset for which to calculate minimum history.
+    through_season : int | None
+        The season up to which to consider historical results.
+    min_results : int, optional
+        The minimum number of results required, by default 306
+
+    Returns
+    -------
+    int
+        The minimum number of historical results required for a fit.
+    """
+    if data.height == 0:
+        logger.info("Given data frame is empty. Returning 0.")
+        return 0
+    max_season = data["season"].max()
+    if through_season is not None:
+        min_season = through_season
+    else:
+        min_season = data["season"].min()
+    history_size = data.filter(pl.col("season") <= min_season).filter(has_result()).height
+    while history_size < min_results:
+        logger.warning("%s has only %d results through season %s, less than the minimum of %d.  ",
+                       data["league"].unique().to_list()[0], history_size, min_season, min_results)
+        if min_season >= max_season:
+            logger.warning("No more seasons to add, returning %d as the minimum history.", history_size)
             break
-        model = _fit_model(model_factory, train_data, date_col, fit_kwargs)
-        if model is not None:
-            _score_window(model, test_data, predict_fn, outcome_fn, home_col,
-                            away_col, date_col, records, extra_cols, model_info_fn)
-        train_end += refit_every
-        logger.info("[walk_forward] refit through %s -- %d/%d matches trained on, %d scored so far", test_data[date_col][-1], min(train_end, n), n, len(records))
-
-    return pl.DataFrame(records)
+        min_season += 1
+        history_size = data.filter(pl.col("season") <= min_season).filter(has_result()).height
+    return history_size
 
 
-def walk_forward(
-        data: pl.DataFrame, 
-        model_factory: Callable[[], Any],
-        predict_fn: Callable,
-        extra_cols: list[str],
-        col_names: dict[str, str] | None = None,
-        min_train_matches: int = 380,
-        refit_every: int = 10,
-        rolling_window: int | None = None,
-        group_refits_by_date: bool = False,
-        fit_kwargs: dict[str, Any] | None = None,
-        model_info_fn: Callable[[Any, str, str, dict[str, Any]], dict[str, Any]] | None = None) -> pl.DataFrame:
-    """Performs walk-forward validation on the given data. The walk-forward
-    step can be determined by the match date or a fixed interval.
-    
+def split_by_partition(rows: pl.DataFrame,
+                     partition_by: str | None) -> Iterator[tuple[str | None, pl.DataFrame]]:
+    """Splits dataset by a given partition column, yielding each partition in a given order.
+
+    Parameters
+    ----------
+    rows : pl.DataFrame
+        The dataset to split into partitions.
+    partition_by : str | None
+        The column name to partition by. If None, yields the entire dataset as a single partition.
+
+    Yields
+    ------
+    tuple[str | None, pl.DataFrame]
+        A tuple containing the partition name (as a string) and the corresponding rows for that partition.
+        If partition_by is None, yields (None, rows).
+    """
+    if partition_by is None:
+        yield None, rows
+    else:
+        for value in rows[partition_by].cast(pl.String).unique().sort().to_list():
+            yield value, rows.filter(pl.col(partition_by).cast(pl.String) == value)
+
+
+def plan_refits(data: pl.DataFrame, min_history: int, refit_after: int) -> list[dict]:
+    """Plan the dates to refit the model on during walk forward backtesting.
+
     Parameters
     ----------
     data : pl.DataFrame
-        Full match history. Must contain the five columns referenced by
-        col_names (or the defaults, if col_names is None). Any
-        additional columns are passed through untouched to the model's
-        fit method, so columns needed only by a specific model's
-        fitting logic don't need to be known.
-        Does not need to be pre-sorted by date as each function 
-        sorts by date_col internally.
-    model_factory : Callable[[], Any]
-        Zero-argument callable that returns a fresh, unfitted model
-        instance. Called once per training window. Must return a new
-        instance on every call, not a shared/reused one; reusing an
-        instance would carry fitted state over from the previous window
-        into the next fit, silently breaking the isolation walk-forward
-        evaluation depends on.
-    predict_fn : Callable
-        Adapts a model's native prediction call into the uniform
-        (model, row) signature this module expects, pulling whatever
-        fields it needs from row itself (e.g. team names) to call the
-        model however its own predict method is actually shaped. Must
-        return probabilities in [home, draw, away] order and
-        is required for rps, brier, log_loss to score correctly.
-    col_names : dict[str, str] | None = None
-        Maps the five required column names, "date_col", "home_col",
-        "away_col", "home_goals_col", "away_goals_col", to the actual
-        column names in data. If None, defaults to
-        {"date_col": "match_date", "home_col": "home_team",
-        "away_col": "away_team", "home_goals_col": "home_goals",
-        "away_goals_col": "away_goals"}. If provided, all five keys are
-        required; a partial mapping raises a KeyError rather than
-        falling back to defaults for the missing keys.
-    min_train_matches : int = 380
-        Number of matches used for model burn in; that is, before any
-        evaluation begins and primarily for model parameters to converge 
-        initially. Subsequent refits grow (or slide, if
-        rolling_window is set) from this starting point.
-    refit_every : int = 10
-        Number of matches between refits. Also determines the size of
-        each test window, since exactly this many matches are scored
-        under a given fit before the next refit occurs. Note that the
-        final window may contain fewer matches.
-    rolling_window : int | None = None
-        Number of most-recent matches to train on at each refit. If
-        None, training uses an expanding window: every past match is
-        kept. If set, training uses a fixed-size sliding window: matches
-        older than rolling_window are dropped as new ones arrive. Note
-        this is redundant (and can discard information a smoother
-        approach would keep) for models that already apply their own
-        time-decay weighting internally
-    group_refits_by_date : bool = False
-        Refit at every matchday boundary, so all matches sharing a date
-        are always scored under the same fitted model. 
-        If False, refit every refit_every matches regardless of date,
-        which can split a single matchday's fixtures across
-        two different fits. 
-    fit_kwargs : dict[str, Any] | None = None
-        Extra keyword arguments forwarded as-is to the model's fit method.
-    model_info_fn : Callable[[Any, str, str, dict[str, Any]], dict[str, Any]] | None
-        Function to extract model parameters information to store in records.
+        The dataset for which to plan refits.
+    min_history : int
+        The minimum number of historical results required for a fit.
+    refit_after : int
+        The number of results after which to refit the model.
+
+    Returns
+    -------
+    list[dict]
+        A list of dictionaries containing the cutoff dates and prediction dates for each refit.
+    """
+    at_last_fit = 0
+    tasks = []
+    for match_date, matches_before_date in results_before_date(data).iter_rows():
+        if matches_before_date < min_history:
+            continue
+        if not tasks or matches_before_date - at_last_fit >= refit_after:
+            if tasks:
+                tasks[-1]["predict_dates"] = tuple(dates)
+            cutoff, dates, at_last_fit = match_date, [], matches_before_date
+            tasks.append({"cutoff": cutoff, "predict_dates": dates})
+        dates.append(match_date)
+    return tasks
+
+
+def get_usable_rows(data: pl.DataFrame, forecaster: Forecaster) -> pl.DataFrame:
+    """Return the rows that can be predicted by a forecaster.
+
+    Parameters
+    ----------
+    data : pl.DataFrame
+        The dataset containing match data.
+    forecaster : Forecaster
+        The forecaster for which to determine usable rows.
 
     Returns
     -------
     pl.DataFrame
-        Dataframe containing the evaluation results 
-        (match date, home/away teams, predicted/actual outcomes).
+        A DataFrame containing only the rows that can be predicted by the given forecaster.
     """
-    if group_refits_by_date:
-        records = walk_forward_by_date(data=data, model_factory=model_factory, predict_fn=predict_fn, col_names=col_names, min_train_matches=min_train_matches, rolling_window=rolling_window, fit_kwargs=fit_kwargs, extra_cols=extra_cols, model_info_fn=model_info_fn)
-    else:
-        records = walk_forward_by_refit_window(data=data, model_factory=model_factory, predict_fn=predict_fn, col_names=col_names, min_train_matches=min_train_matches, refit_every=refit_every, rolling_window=rolling_window, fit_kwargs=fit_kwargs, extra_cols=extra_cols, model_info_fn=model_info_fn)
+    usable = data.filter(has_result(), *(pl.col(p).is_not_null() for p in forecaster.predictors))
+    return usable
 
-    return records
+
+def walk_forward_refit(forecaster: RefitForecaster, data: pl.DataFrame, n_jobs: int) -> pl.DataFrame:
+    """Perform a walk forward backtest with a forecaster that is continuously refit after some interval.
+
+    Parameters
+    ----------
+    forecaster : RefitForecaster
+        The forecaster that predicts on the data.
+    data : pl.DataFrame
+        Data to fit and predict on.
+    n_jobs : int
+        Number of jobs to run in parallel for refitting.
+
+    Returns
+    -------
+    pl.DataFrame
+        Input dataset with forecaster predictions added to it.
+    """
+    check_forecaster_column_name_duplication(data, forecaster.name)
+    usable = get_usable_rows(data, forecaster)
+    jobs = []
+    min_history = get_min_history(usable, FIRST_XG_SEASON)
+    if usable.height == 0:
+        logger.info("No usable data found. Exiting walk forward early and returning the data as is.")
+        return data
+    partition = usable["league"].unique().to_list()[0]
+
+    # loop through cutoff dates and dates to predict 
+    for task in plan_refits(usable, min_history, forecaster.refit_after):
+        dates = task["predict_dates"]
+        cutoff = task["cutoff"]
+        fixtures = usable.filter(pl.col("match_date").is_in(dates))
+        if fixtures.height == 0:
+            continue
+        history = usable.filter((pl.col("match_date") < cutoff) & has_result())
+        jobs.append(delayed(fit_and_predict)(forecaster, history, fixtures, cutoff, partition))
+    logger.info("%s partition %s: %d fits", forecaster.name, partition, len(jobs))
+
+    results = [r for r in Parallel(n_jobs=n_jobs)(jobs) if r is not None and r.height != 0]
+    if results == [] or results is None:
+        logger.info("Results produced are empty so returning the data as is.")
+        return data
+    combined_results = pl.concat(results)
+    combined_results_with_probs = name_forecaster_cols(model_probs_from_grids("grid", combined_results), forecaster.name)
+    return data.join(combined_results_with_probs, on=ID, how="left")
+
+
+def walk_forward_market(forecaster: MarketOddsForecaster, data: pl.DataFrame) -> pl.DataFrame:
+    """Perform a walk forward backtest with a market forecaster that is requires no refitting. 
+
+    Parameters
+    ----------
+    forecaster : MarketOddsForecaster
+        Forecaster that uses existing market odds.
+
+    data : pl.DataFrame
+        Dataset containing odds and results.
+
+    Returns
+    -------
+    pl.DataFrame
+        Input dataset with market predictions added.
+    """
+    check_forecaster_column_name_duplication(data, forecaster.name)
+    usable = data
+    if usable.height == 0:
+        return data
+    results = name_forecaster_cols(forecaster.predict(usable), forecaster.name)
+    return data.join(results, on=ID, how="left")
+
+
+def run_forecaster(forecaster: Forecaster, data: pl.DataFrame, n_jobs: int = 8) -> pl.DataFrame:
+    """Run a forecaster on all partitions of data.
+
+    Parameters
+    ----------
+    forecaster : Forecaster
+        The forecaster to run.
+    data : pl.DataFrame
+        The match data to predict.
+    n_jobs : int, optional
+        The number of parallel jobs to use for refitting. Ignored for stateless forecasters.
+
+    Returns
+    -------
+    pl.DataFrame
+        The predictions for all usable rows in data.
+    """
+    outputs = []
+    for _partition, partitioned_data in split_by_partition(data, "league"):
+        if isinstance(forecaster, RefitForecaster):
+            outputs.append(walk_forward_refit(forecaster, partitioned_data, n_jobs))
+        elif isinstance(forecaster, MarketOddsForecaster):
+            outputs.append(walk_forward_market(forecaster, partitioned_data))
+        else:
+            raise InvalidParameterError(f"{forecaster!r} is neither a refit nor a stateless forecaster.")
+        
+    outputs = pl.concat(outputs)
+    if outputs.height != data.height:
+        logger.error("Forecaster %s returned dataframe with %d rows instead of %d rows.",
+                       forecaster.name, outputs.height, data.height)
+        raise InvalidMatchDataError(f"Forecaster {forecaster.name} returned dataframe with {outputs.height} rows instead of {data.height} rows.")
+    return outputs.sort(ID)
+
+
+def full_run(forecasters: list[Forecaster], data: pl.DataFrame, n_jobs: int = 8) -> pl.DataFrame:
+    """Run a forecaster on all partitions of data and return the predictions.
+
+    Parameters
+    ----------
+    forecasters : list[Forecaster]
+        The forecasters to run.
+    data : pl.DataFrame
+        The match data to predict.
+    n_jobs : int, optional
+        The number of parallel jobs to use for refitting. Ignored for stateless forecasters.
+
+    Returns
+    -------
+    pl.DataFrame
+        The predictions for all usable rows in data.
+    """
+    updated_data = data
+    for forecaster in forecasters:
+        logger.info("Running %s", forecaster.name)
+        updated_data = run_forecaster(forecaster, updated_data, n_jobs)
+    return updated_data
+
+
+def fit_and_predict(forecaster: RefitForecaster, train: pl.DataFrame, test: pl.DataFrame, cutoff: date, partition: str | None) -> pl.DataFrame:
+    """Fits a forecaster on train data and predicts on test data. 
+
+    Parameters
+    ----------
+    forecaster : RefitForecaster
+        Forecaster to fit and predict.
+    train : pl.DataFrame
+        Dataset to fit on.
+    test : pl.DataFrame
+        Dataset to predict on.
+    cutoff : date
+        Cutoff date separating the test and train data.
+    partition : str | None
+        Parameter to partition the data by, for example league.
+
+    Returns
+    -------
+    np.ndarray
+        Array of forecaster predictions.
+    """
+    if train.height == 0:
+        raise InvalidMatchDataError(f"No training data before {cutoff} for partition {partition}.")
+    if test.height == 0:
+        raise InvalidMatchDataError(f"No test data to predict after {cutoff} for partition {partition}.")
+    if train.height and train["match_date"].max() >= cutoff:
+            raise LeakageError(f"{forecaster.name!r}: training data reaches the cutoff {cutoff}.")
+    try:
+        model = forecaster.fit(train)
+    except Exception: # probably narrow this down to a specific exception type later, but for now catch all and log it
+        logger.exception("%s partition %s: fit at %s failed (%d training rows). Returning an empty dataset.",
+                            forecaster.name, partition, cutoff, train.height)
+        return pl.DataFrame({})
+    return forecaster.predict(model, test)

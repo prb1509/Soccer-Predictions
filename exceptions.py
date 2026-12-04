@@ -28,9 +28,20 @@ class InvalidParameterError(SoccerPredictionsError):
     """A constructor or function argument is out of its valid range.
 
     Examples: a non-negative rho_bound passed to DixonColes (bounds
-    require rho_bound < 0); a non-positive refit_every or
-    rolling_window passed to walk_forward; a block_size larger than
-    the series length passed to block_bootstrap.
+    require rho_bound < 0); a non-positive refit_after passed to a
+    walk-forward forecaster; a block_size larger than the series length
+    passed to block_bootstrap.
+    """
+
+
+class LeakageError(SoccerPredictionsError):
+    """Walk-forward bookkeeping detected information from on or after a
+    forecast's cutoff reaching a model, or a model returning output
+    for matches it was not asked to predict.
+
+    Examples: a training window containing a match dated on the
+    cutoff; a forecaster's predict returning rows for match_ids that were
+    not among its fixtures.
     """
 
 

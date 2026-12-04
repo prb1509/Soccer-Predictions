@@ -1,16 +1,19 @@
 from scipy.optimize import minimize
+from scipy.special import gammaln, xlogy
 import numpy as np
 import polars as pl
-from scipy.stats import poisson
 from datetime import datetime, date
-from exceptions import OptimizationError, InvalidParameterError, ModelNotFittedError
+from exceptions import (OptimizationError, InvalidParameterError, InvalidMatchDataError,
+                        ModelNotFittedError)
+from validation.scoring import independent_poisson_grids
 import logging
 logger = logging.getLogger(__name__)
 
 class DixonColes:
-    def __init__(self, fit_options: dict | None = None, 
-                 rho_init: float | None = None, 
-                 rho_bound: float | None = None) -> None:
+    def __init__(self, fit_options: dict | None = None,
+                 rho_init: float | None = None,
+                 rho_bound: float | None = None,
+                 predictors: tuple[str, str] = ("home_goals", "away_goals")) -> None:
         """Initialize the model configuration.
 
         Parameters
@@ -21,11 +24,19 @@ class DixonColes:
             Initial value for the rho parameter, by default None
         rho_bound : float | None, optional
             Lower bound for the rho parameter, by default None
+        predictors : tuple[str, str], optional
+            Home and away columns the model is fitted to, by default
+            ("home_goals", "away_goals"). Any non-negative per-team
+            quantity works, e.g. non-penalty xG, in which case the
+            fitted rates are expected xG rather than expected goals;
+            see fit for what changes.
         """
         if fit_options is None:
             self.fit_options = {"disp": True, "maxiter": 1000}
         else:
             self.fit_options = fit_options
+
+        self.predictors = tuple(predictors)
 
         if rho_init is None:
             self.rho_init = -0.05
@@ -40,8 +51,8 @@ class DixonColes:
             self.rho_bound = rho_bound
 
 
-    def fit(self, data: pl.DataFrame, reference_date: datetime | date | None = None, 
-            xi: float = 0) -> None:
+    def fit(self, data: pl.DataFrame, reference_date: datetime | date | None = None,
+            xi: float = 0, rng: np.random.Generator | None = None) -> None:
         """Fit the Dixon-Coles model to historical match data.
         Estimates per-team attack and defense ratings along with the
         home advantage parameter (gamma) and the low-score
@@ -49,12 +60,24 @@ class DixonColes:
         time-weighted) Dixon-Coles log-likelihood via 
         constrained (sum of attack parameters = 0) optimization.
 
+        Non-integer predictors (xG, say) are fitted by the same
+        Poisson log-likelihood read as a quasi-likelihood, so the
+        fit stays valid for any continuous non-negative predictors. Two
+        things do not carry over and are switched off automatically
+        whenever the predictors is not integer-valued: the tau
+        low-score correction, whose cells are the exact scorelines
+        0-0, 1-0, 0-1 and 1-1, so rho is held at 0; and
+        predict/predict_grid, since a Poisson distribution over xG
+        values is not a scoreline distribution. What remains is
+        expected_goals, which returns the fitted rates, and the
+        attack and defense ratings.
+
         Parameters
         ----------
         data : pl.DataFrame
             Match results containing at least the columns
-            "home_team", "away_team", "home_goals", "away_goals",
-            and "match_date".
+            "home_team", "away_team", "match_date" and the two
+            predictors columns.
         reference_date : datetime | date | None, optional
             Date from which time-decay weights are computed.
             The default, None, sets this to the latest match date in 
@@ -63,29 +86,32 @@ class DixonColes:
             Time-decay rate controlling how quickly older matches
             lose influence. xi=0 disables decay which is enabled
             by default.
+        rng : np.random.Generator | None, optional
+            Source of randomness for the optimizer's starting point.
+            Pass a seeded generator for reproducible fits. The default,
+            None, uses a fresh unseeded generator.
         """
         logger.info("Fitting Dixon-Coles model with xi=%f", xi)
+        self._store_predictors(data)
         self._store_team_info(data)
         if reference_date is None:
             reference_date = max(data["match_date"])
         self._compute_time_decay_weights(reference_date, xi, data)
-        raw_result = self._optimize_parameters(data)
+        raw_result = self._optimize_parameters(data, rng=rng)
         self.team_ratings, self.gamma, self.rho = self._clean_raw_result(raw_result)
         self.result = self.team_ratings | {"gamma": self.gamma, "rho": self.rho}
         logger.debug("Fitted model parameters: %s", self.result)
 
 
-    def predict(self, home_team: str, away_team: str, 
+    def predict(self, home_team: str, away_team: str,
                 max_goals: int = 15) -> tuple[float, float, float]:
         """Predict outcome probabilities for a single fixture.
-        Combines the fitted attack/defense ratings for both teams
-        with the home advantage and rho parameters to compute
-        expected goals for each side, then derives match outcome
-        probabilities from the Dixon-Coles-adjusted Poisson score
-        distribution. Teams that were not present in the training
-        data are assumed to be newly promoted teams and thus fall 
-        back to the average rating of the weakest rated
-        teams.
+        Derived from the scoreline distribution returned by
+        predict_grid: home win is every cell with more home goals,
+        draw the diagonal, away win every cell with more away goals.
+        Teams that were not present in the training data are assumed
+        to be newly promoted teams and thus fall back to the average
+        rating of the weakest rated teams.
 
         Parameters
         ----------
@@ -94,8 +120,7 @@ class DixonColes:
         away_team : str
             Name of the away team
         max_goals : int, optional
-            Maximum number of goals to consider in the probability 
-            calculation, by default 15
+            Size of the score grid, see predict_grid, by default 15
 
         Returns
         -------
@@ -103,9 +128,67 @@ class DixonColes:
             Probabilities of a home win, draw, and away win,
             respectively; sum to 1.
         """
-        if max_goals <= 0:
-            logger.error("Invalid max_goals parameter: %d. Must be positive.", max_goals)
-            raise InvalidParameterError("max_goals must be positive.")
+        grid = self.predict_grid(home_team, away_team, max_goals=max_goals)
+        prob_home = float(np.tril(grid, -1).sum())
+        prob_draw = float(np.trace(grid))
+        prob_away = float(np.triu(grid, 1).sum())
+        logger.debug("Predicted probabilities: %s, %s, %s", prob_home, prob_draw, prob_away)
+        return prob_home, prob_draw, prob_away
+
+
+    def predict_grid(self, home_team: str, away_team: str,
+                     max_goals: int = 15) -> np.ndarray:
+        """Predict the scoreline distribution for a single fixture.
+        Combines the fitted attack/defense ratings for both teams
+        with the home advantage and rho parameters to compute
+        expected goals for each side, then builds the
+        Dixon-Coles-adjusted Poisson joint distribution of goals.
+
+        Parameters
+        ----------
+        home_team : str
+            Name of the home team
+        away_team : str
+            Name of the away team
+        max_goals : int, optional
+            Index of the last row/column of the grid, which holds
+            "max_goals or more" goals so the grid sums to 1 without
+            truncation, by default 15. Must be at least 2 so the
+            low-score cells tau adjusts are exact counts.
+
+        Returns
+        -------
+        np.ndarray
+            Array of shape (max_goals + 1, max_goals + 1) where
+            entry [i, j] is P(home goals = i, away goals = j).
+        """
+        if max_goals < 2:
+            logger.error("Invalid max_goals parameter: %d. Must be at least 2.", max_goals)
+            raise InvalidParameterError("max_goals must be at least 2.")
+        # if not getattr(self, "discrete_predictors", True):
+        #     logger.error("predict_grid called on a model fitted to the continuous predictors %s.", self.predictors)
+        #     raise InvalidParameterError(
+        #         f"This model was fitted to {list(self.predictors)}, which is not a goal count, so its rates "
+        #         "do not define a scoreline distribution. Use expected_goals for the fitted rates.")
+        lambda_home, lambda_away = self.expected_goals(home_team, away_team)
+        return self._score_grid(lambda_home, lambda_away, self.rho, max_goals)
+
+
+    def expected_goals(self, home_team: str, away_team: str) -> tuple[float, float]:
+        """Expected goals (Poisson rates) for a single fixture.
+
+        Parameters
+        ----------
+        home_team : str
+            Name of the home team
+        away_team : str
+            Name of the away team
+
+        Returns
+        -------
+        tuple[float, float]
+            Expected home goals and expected away goals.
+        """
         if not hasattr(self, "team_ratings"):
             logger.error("Model has not been fitted yet. Call fit() before predict(). Model is missing team_ratings.")
             raise ModelNotFittedError("Model must be fitted before making predictions.")
@@ -115,31 +198,12 @@ class DixonColes:
         if not hasattr(self, "rho"):
             logger.error("Model has not been fitted yet. Call fit() before predict(). Model is missing rho.")
             raise ModelNotFittedError("Model must be fitted before making predictions.")
-        average_attack, average_defense = self._trimmed_bottom_ratings(n_bottom=5, trim=2)
-        if home_team not in self.team_ratings:
-            attack_home = average_attack
-            defense_home = average_defense
-            self.team_ratings[home_team] = {"attack": attack_home, "defense": defense_home}
-        else:
-            attack_home = self.team_ratings[home_team]["attack"]
-            defense_home = self.team_ratings[home_team]["defense"]
+        home_ratings = self.get_team_rating(home_team)
+        away_ratings = self.get_team_rating(away_team)
 
-        if away_team not in self.team_ratings:
-            attack_away = average_attack
-            defense_away = average_defense
-            self.team_ratings[away_team] = {"attack": attack_away, "defense": defense_away}
-        else:
-            attack_away = self.team_ratings[away_team]["attack"]
-            defense_away = self.team_ratings[away_team]["defense"]
-
-
-        lambda_home = np.exp(attack_home + defense_away + self.gamma)
-        lambda_away = np.exp(attack_away + defense_home)
-        prob_home, prob_draw, prob_away = self._calculate_match_probabilities(lambda_home, lambda_away, self.rho, max_goals=max_goals)
-
-        logger.info("Predicted probabilities: %s, %s, %s", prob_home, prob_draw, prob_away)
-
-        return prob_home, prob_draw, prob_away
+        lambda_home = float(np.exp(home_ratings["attack"] + away_ratings["defense"] + self.gamma))
+        lambda_away = float(np.exp(away_ratings["attack"] + home_ratings["defense"]))
+        return lambda_home, lambda_away
 
 
     def _tau(self, home_goals: np.ndarray, away_goals: np.ndarray,
@@ -329,8 +393,7 @@ class DixonColes:
                     lambda_home: np.ndarray, lambda_away: np.ndarray,
                     home_goals: np.ndarray, away_goals: np.ndarray, 
                     rho: float, tau: np.ndarray) -> float:
-        """
-        Gradient contribution of the tau term with respect to a team's defense rating.
+        """Gradient contribution of the tau term with respect to a team's defense rating.
 
         Sums d(log tau)/d(beta_team) over every match involving
         said team (as either the home or away side), restricted to the
@@ -496,7 +559,7 @@ class DixonColes:
             Flat parameter vector of length 2 * n_teams + 2:
             attack ratings, defense ratings, gamma, and rho, in that order.
         data : pl.DataFrame
-            Match data.
+            Match data. Unused; the predictors were cached by fit.
 
         Returns
         -------
@@ -507,10 +570,12 @@ class DixonColes:
         attack_home, attack_away, defense_home, defense_away = self._map_team_params_to_matches(attack, defense, self.home_teams, self.away_teams, self.teams_indices)
         lambda_home = np.exp(attack_home + defense_away + gamma)
         lambda_away = np.exp(attack_away + defense_home)
-        home_goals = data["home_goals"].to_numpy()
-        away_goals = data["away_goals"].to_numpy()
-        log_tau = np.log(self._tau(home_goals, away_goals, lambda_home, lambda_away, rho))
-        log_likelihood_per_match = log_tau + poisson.logpmf(home_goals, lambda_home) + poisson.logpmf(away_goals, lambda_away)
+        home_predictor, away_predictor = self.home_predictor, self.away_predictor
+        log_likelihood_per_match = (self._log_poisson(home_predictor, lambda_home)
+                                    + self._log_poisson(away_predictor, lambda_away))
+        if self.discrete_predictors:
+            log_likelihood_per_match = log_likelihood_per_match + np.log(
+                self._tau(home_predictor, away_predictor, lambda_home, lambda_away, rho))
         return -np.sum(self.delta_time_weights * log_likelihood_per_match)
 
 
@@ -529,34 +594,40 @@ class DixonColes:
             Flat parameter vector of length 2 * n_teams + 2:
             attack ratings, defense ratings, gamma, and rho, in that order.
         data : pl.DataFrame
-            Match data.
+            Match data. Unused; the predictors were cached by fit.
 
         Returns
         -------
         np.ndarray
             Analytic gradient of the negative log-likelihood with
             respect to all parameters. Has same shape as params.
+            The rho entry is 0 for a continuous predictors, which
+            leaves rho at its (pinned) starting value of 0.
         """
         attack, defense, gamma, rho = self._unpack_dc_params(params, self.n_teams)
         attack_home, attack_away, defense_home, defense_away = self._map_team_params_to_matches(attack, defense, self.home_teams, self.away_teams, self.teams_indices)
         lambda_home = np.exp(attack_home + defense_away + gamma)
         lambda_away = np.exp(attack_away + defense_home)
-        home_goals = data["home_goals"].to_numpy()
-        away_goals = data["away_goals"].to_numpy()
-        tau = self._tau(home_goals, away_goals, lambda_home, lambda_away, rho)
+        home_predictor, away_predictor = self.home_predictor, self.away_predictor
         gradient = np.zeros(len(params))
-        grad_rho = self._dtau_drho(home_goals, away_goals, lambda_home, lambda_away, tau)
-        grad_gamma = self._dtau_dgamma(home_goals, away_goals, lambda_home, lambda_away, rho, tau) + self._dlogpoiss_dgamma(lambda_home, home_goals)
+        grad_gamma = self._dlogpoiss_dgamma(lambda_home, home_predictor)
         for idx, team in enumerate(self.teams_indices):
-            gradient[idx] = self._dtau_dalpha(team, lambda_home, lambda_away, home_goals, away_goals, rho, tau) + self._dlogpoiss_dalpha(team, lambda_home, lambda_away, home_goals, away_goals)
-            gradient[idx + self.n_teams] = self._dtau_dbeta(team, lambda_home, lambda_away, home_goals, away_goals, rho, tau) + self._dlogpoiss_dbeta(team, lambda_home, lambda_away, home_goals, away_goals)
+            gradient[idx] = self._dlogpoiss_dalpha(team, lambda_home, lambda_away, home_predictor, away_predictor)
+            gradient[idx + self.n_teams] = self._dlogpoiss_dbeta(team, lambda_home, lambda_away, home_predictor, away_predictor)
+        if self.discrete_predictors:
+            tau = self._tau(home_predictor, away_predictor, lambda_home, lambda_away, rho)
+            gradient[-1] = self._dtau_drho(home_predictor, away_predictor, lambda_home, lambda_away, tau)
+            grad_gamma += self._dtau_dgamma(home_predictor, away_predictor, lambda_home, lambda_away, rho, tau)
+            for idx, team in enumerate(self.teams_indices):
+                gradient[idx] += self._dtau_dalpha(team, lambda_home, lambda_away, home_predictor, away_predictor, rho, tau)
+                gradient[idx + self.n_teams] += self._dtau_dbeta(team, lambda_home, lambda_away, home_predictor, away_predictor, rho, tau)
         gradient[-2] = grad_gamma
-        gradient[-1] = grad_rho
         return -gradient
 
 
-    def _optimize_parameters(self, data: pl.DataFrame, 
-                             require_convergence: bool = True) -> np.ndarray:
+    def _optimize_parameters(self, data: pl.DataFrame,
+                             require_convergence: bool = True,
+                             rng: np.random.Generator | None = None) -> np.ndarray:
         """Fit model parameters via constrained maximum-likelihood optimization.
         Initializes attack/defense ratings from a small random
         normal distribution, gamma at 0.1, and rho at
@@ -571,6 +642,9 @@ class DixonColes:
             Match data used to evaluate the log-likelihood and its gradient.
         require_convergence : bool, optional
             If True, raise an OptimizationError if the optimizer fails to converge.
+        rng : np.random.Generator | None, optional
+            Source of randomness for the initial parameters. The
+            default, None, uses a fresh unseeded generator.
 
         Returns
         -------
@@ -580,17 +654,20 @@ class DixonColes:
             Returned by scipy.optimize.minimize.
         """
         logger.info("Starting optimization of Dixon-Coles model parameters.")
-        initial_params = np.random.rand(2 * self.n_teams + 2)  # attack, defense, home_advantage, rho
-        initial_params[:self.n_teams] = np.random.normal(0, 0.1, self.n_teams)
-        initial_params[self.n_teams:2 * self.n_teams] = np.random.normal(0, 0.1, self.n_teams)
+        if rng is None:
+            rng = np.random.default_rng()
+        initial_params = rng.random(2 * self.n_teams + 2)  # attack, defense, home_advantage, rho
+        initial_params[:self.n_teams] = rng.normal(0, 0.1, self.n_teams)
+        initial_params[self.n_teams:2 * self.n_teams] = rng.normal(0, 0.1, self.n_teams)
         initial_params[2 * self.n_teams] = 0.1
-        initial_params[-1] = self.rho_init
+        initial_params[-1] = self.rho_init if self.discrete_predictors else 0.0
         constraint = {"type": "eq",
                       "fun": lambda params: np.sum(params[:self.n_teams])}
-        bounds = ([(-1.5, 1.5)] * self.n_teams + 
-                  [(-1.5, 1.5)] * self.n_teams + 
-                  [(0, 0.5)] + 
-                  [(self.rho_bound, 0)])
+        rho_bounds = (self.rho_bound, 0) if self.discrete_predictors else (0.0, 0.0)
+        bounds = ([(-1.5, 1.5)] * self.n_teams +
+                  [(-1.5, 1.5)] * self.n_teams +
+                  [(0, 0.5)] +
+                  [rho_bounds])
         
         result = minimize(self._log_likelihood, initial_params, args=(data), constraints=constraint,
                            options=self.fit_options, bounds=bounds, jac=self._log_likelihood_gradient)
@@ -599,18 +676,6 @@ class DixonColes:
             if require_convergence:
                 raise OptimizationError("Failed to converge.")
         return result.x 
-
-
-    def save_model(self, file_path):
-        # Save the model parameters to a file
-        # This is a placeholder for the actual saving logic
-        raise NotImplementedError("Saving model is not yet implemented")
-
-
-    def load_model(self, file_path):
-        # Load the model parameters from a file
-        # This is a placeholder for the actual loading logic
-        raise NotImplementedError("Loading model is not yet implemented")
 
 
     def _clean_raw_result(self, 
@@ -663,6 +728,41 @@ class DixonColes:
         print(f"Rho: {self.rho:.4f}")
 
 
+    def _store_predictors(self, data: pl.DataFrame) -> None:
+        """Cache the predictor arrays and whether they are counts.
+
+        A predictor that is not integer-valued turns off the tau
+        correction, sets rho to 0 and blocks predict/predict_grid;
+        see fit.
+
+        Parameters
+        ----------
+        data : pl.DataFrame
+            Match data containing the two predictor columns.
+
+        Raises
+        ------
+        InvalidMatchDataError
+            A predictor column is missing, or holds a null, NaN or
+            negative value.
+        """
+        missing = [column for column in self.predictors if column not in data.columns]
+        if missing:
+            logger.error("Predictor columns missing from the training data: %s", missing)
+            raise InvalidMatchDataError(f"Training data is missing predictor columns {missing}.")
+        home, away = (data[column].to_numpy().astype(float) for column in self.predictors)
+        if np.isnan(home).any() or np.isnan(away).any():
+            logger.error("Predictor columns %s contain nulls or NaNs.", list(self.predictors))
+            raise InvalidMatchDataError(f"Predictor columns {list(self.predictors)} contain nulls or NaNs.")
+        if (home < 0).any() or (away < 0).any():
+            logger.error("Predictor columns %s contain negative values.", list(self.predictors))
+            raise InvalidMatchDataError(f"Predictor columns {list(self.predictors)} contain negative values.")
+        self.home_predictor, self.away_predictor = home, away
+        self.discrete_predictors = bool(np.all(home == np.rint(home)) and np.all(away == np.rint(away)))
+        logger.debug("Predictor %s is %s", self.predictors,
+                     "integer-valued" if self.discrete_predictors else "continuous")
+
+
     def _store_team_info(self, data: pl.DataFrame) -> None:
         """Cache team indexing and home/away arrays needed for fitting.
 
@@ -695,10 +795,8 @@ class DixonColes:
         return home_mask, away_mask
 
 
-    def _compute_time_decay_weights(self, 
-                                    reference_date: datetime | date,
-                                    xi: float, 
-                                    data: pl.DataFrame) -> None:
+    def _compute_time_decay_weights(self, reference_date: datetime | date,
+                                    xi: float, data: pl.DataFrame) -> None:
         """Compute and store per-match time-decay weights.
 
         Parameters
@@ -714,9 +812,29 @@ class DixonColes:
         self.delta_time_weights = self._phi(xi, time_diff.to_numpy())
 
 
-    def _trimmed_bottom_ratings(self, n_bottom: int = 5, 
-                                trim: int = 2) -> tuple[float, float]:
-        """_summary_
+    def get_team_rating(self, team: str) -> dict[str, float]:
+        """Returns the attack and defense ratings for a team. Teams not
+        present in the training data fall back to the average rating of
+        the weakest rated teams, without being added to team_ratings.
+
+        Parameters
+        ----------
+        team : str
+            Name of the team
+
+        Returns
+        -------
+        dict[str, float]
+            The team's "attack" and "defense" ratings
+        """
+        if team in self.team_ratings:
+            return self.team_ratings[team]
+        attack, defense = self._trimmed_bottom_ratings(n_bottom=5, trim=2)
+        return {"attack": attack, "defense": defense}
+
+
+    def _trimmed_bottom_ratings(self, n_bottom: int = 5, trim: int = 2) -> tuple[float, float]:
+        """Get the average attack and defense ratings of the weakest teams, excluding the lowest-rated outliers.
 
         Parameters
         ----------
@@ -744,16 +862,17 @@ class DixonColes:
         return avg_attack, avg_defense
 
 
-    def _calculate_match_probabilities(self, lambda_home: float,
-                                      lambda_away: float, rho: float,
-                                      max_goals: int = 15) -> tuple[float, float, float]:
-        """Compute win/draw/loss probabilities from Dixon-Coles expected goals.
+    def _score_grid(self, lambda_home: float, lambda_away: float,
+                    rho: float, max_goals: int = 15) -> np.ndarray:
+        """Compute the Dixon-Coles joint scoreline distribution.
 
-        Sums the Dixon-Coles joint probability over
-        every scoreline in the [0, max_goals] x [0, max_goals]
-        grid, aggregating into home win, draw, and away win totals,
-        then normalizes them to account for the truncated goal
-        range.
+        Outer product of the two Poisson marginals, with the tau
+        adjustment applied to the four low-score cells. The last
+        row/column holds the Poisson tail probability mass (max_goals or more);
+        that is, no scoreline probability is dropped. The tau adjustment
+        preserves total mass, so the grid should sum to 1 up to floating
+        point error and tau's 1e-10 floor; a renormalization is performed
+        to remove that residue.
 
         Parameters
         ----------
@@ -764,31 +883,45 @@ class DixonColes:
         rho : float
             Correlation parameter.
         max_goals : int, optional
-            Maximum number of goals to consider, by default 15
+            Index of the "max_goals or more" row/column, by default 15
 
         Returns
         -------
-        tuple[float, float, float]
-            Normalized probabilities of a home win, 
-            draw, and away win in that order.
+        np.ndarray
+            Array of shape (max_goals + 1, max_goals + 1) where
+            entry [i, j] is P(home goals = i, away goals = j).
         """
-        prob_home = 0.0
-        prob_away = 0.0
-        prob_draw = 0.0
-        for home_goals in range(max_goals + 1):
-            for away_goals in range(max_goals + 1):
-                tau = self._tau(np.array([home_goals]), np.array([away_goals]),
-                                   np.array([lambda_home]), np.array([lambda_away]), rho)[0]
-                prob = poisson.pmf(home_goals, lambda_home) * poisson.pmf(away_goals, lambda_away) * tau
-                if home_goals > away_goals:
-                    prob_home += prob
-                elif away_goals > home_goals:
-                    prob_away += prob
-                else:
-                    prob_draw += prob
+        grid = independent_poisson_grids(np.array([lambda_home]), np.array([lambda_away]), max_goals)[0]
+        if self.discrete_predictors:
+            tau = self._tau(np.array([0, 0, 1, 1]), np.array([0, 1, 0, 1]),
+                            np.full(4, lambda_home), np.full(4, lambda_away), rho)
+            grid[:2, :2] *= tau.reshape(2, 2)
+        return grid / grid.sum()
 
-        p_home, p_draw, p_away = self._normalize_probabilities(prob_home, prob_draw, prob_away)
-        return p_home, p_draw, p_away
+
+    @staticmethod
+    def _log_poisson(predictors: np.ndarray, rate: np.ndarray) -> np.ndarray:
+        """Poisson log-density, valid for a non-integer predictors.
+
+        Identical to scipy.stats.poisson.logpmf for integer counts,
+        but defined everywhere on the non-negative reals, which
+        logpmf is not. The gammaln term does not involve any
+        parameter, so it shifts the log-likelihood without affecting
+        the fit.
+
+        Parameters
+        ----------
+        predictors : np.ndarray
+            Observed predictors per match; must be non-negative.
+        rate : np.ndarray
+            Expected predictors (Poisson rate) per match; must be positive.
+
+        Returns
+        -------
+        np.ndarray
+            Log-density per match.
+        """
+        return xlogy(predictors, rate) - rate - gammaln(predictors + 1)
 
 
     @staticmethod
@@ -884,24 +1017,3 @@ class DixonColes:
         gamma = params[2 * n_teams] 
         rho = params[-1]
         return attack, defense, gamma, rho
-
-
-    @staticmethod
-    def _normalize_probabilities(*probs: float) -> tuple[float, ...]:
-        """Normalizes a set of probabilities to sum up to unity.
-
-        Parameters
-        ----------
-        *probs : float
-            One or more raw probability values to normalize together.
-
-        Returns
-        -------
-        tuple[float, ...]
-            Normalized probabilities.
-        """
-        total = sum(probs)
-        logger.info("Normalizing factor=%f", total)
-        if total < 0.99:
-            logger.warning("Normalizing factor is low: %f", total)
-        return tuple(p / total for p in probs)
