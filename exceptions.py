@@ -29,7 +29,7 @@ class InvalidParameterError(SoccerPredictionsError):
 
     Examples: a non-negative rho_bound passed to DixonColes (bounds
     require rho_bound < 0); a non-positive refit_after passed to a
-    walk-forward Node; a block_size larger than the series length
+    walk-forward forecaster; a block_size larger than the series length
     passed to block_bootstrap.
     """
 
@@ -40,7 +40,7 @@ class LeakageError(SoccerPredictionsError):
     for matches it was not asked to predict.
 
     Examples: a training window containing a match dated on the
-    cutoff; a node's predict returning rows for match_ids that were
+    cutoff; a forecaster's predict returning rows for match_ids that were
     not among its fixtures.
     """
 
